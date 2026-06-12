@@ -11,7 +11,7 @@ TEMP_K=298.5
 # duration of the simulation nanoseconds
 DUR_NS=100
 # subdirs will start with this prefix
-pref=mdout
+pref=out
 ###### END  INPUTS #######
 
 # make a trial dir and move there
