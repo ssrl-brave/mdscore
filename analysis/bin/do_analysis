@@ -1,0 +1,412 @@
+#!/bin/bash
+###############################################################################
+# do_analysis  -  full MD analysis pipeline for ONE mapped system, all 3 trials.
+#
+# Runs, per system:
+#   * original analysis (steps a-l) for EACH trial  -> top CSV table
+#   * dihedral entropy for EACH trial               -> bottom CSV table (2a)
+#   * GIST water thermodynamics for ONE trial, strided (fast) -> bottom (2b)
+#   * ProLIF (optional, the only multi-core step)   -> its own folder, not in CSV
+#   * combine everything -> <system>_features.csv (+ numeric version)
+#
+# PORTABLE: no user-specific paths are hardcoded. Point it at any mapped system
+# built by map_system.sh and pass the contacts CSV. Distance & water residues
+# are read from that contacts_summary.csv, not hardcoded.
+#
+# Usage:
+#   bash do_analysis <MAPPED_SYSTEM_DIR> [OUTPUT_DIR] [options]
+#
+#   MAPPED_SYSTEM_DIR : a system_*_mapped folder (has mdout.tleap/, trial_*/…)
+#   OUTPUT_DIR        : where results go (default: <MAPPED_SYSTEM_DIR>/analysis_output)
+#
+# Options (all have sensible defaults):
+#   --contacts PATH     contacts_summary.csv for distance/water residues (REQUIRED)
+#   --prot-first N      first protein residue           (default 1)
+#   --prot-last  N      last  protein residue            (default 167)
+#   --lig-res    N      ligand residue number            (default prot-last+1)
+#   --lig-resname NAME  ligand residue name              (default UNL)
+#   --nframes    N      trajectory frames to read        (default 5000)
+#   --trials     N      number of trials                 (default 3)
+#   --temp       K      temperature for T*S              (default 298.15)
+#   --clust-epsilon X   clustering epsilon               (default 2.0)
+#   --clust-sieve   N   clustering sieve                 (default 10)
+#   --min-systems   N   contact residue must appear in >=N systems (default 1)
+#   --gist-trial    N   which trial to run GIST on        (default 1)
+#   --gist-stride   N   GIST: use every Nth frame         (default 10)
+#   --prolif-jobs   N   run ProLIF with N cores (0 = skip) (default 0)
+#   --prolif-trial  N   which trial to run ProLIF on       (default 1)
+#   --skip-gist         do not run GIST
+#   --skip-dihedral     do not run dihedral entropy
+#   --force             recompute every step even if outputs already exist
+#                       (default: skip steps whose output is already present,
+#                        so a re-run resumes instead of redoing slow MMGBSA/GIST)
+#
+# Per-step logs are written under <OUTPUT_DIR>/logs and <OUTPUT_DIR>/trial_*/logs.
+#
+# Requires the amber/analysis conda env active (cpptraj, MMPBSA.py,
+# ante-MMPBSA.py, mdtraj, rdkit, numpy, pandas). ProLIF needs its own env.
+###############################################################################
+
+# ---- resolve this script's directory (so helper scripts are found) ---------
+SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ---- wall-clock timing -----------------------------------------------------
+START_TS=$(date +%s)
+fmt_elapsed () {  # $1 = seconds -> "Hh Mm Ss"
+  local s=$1
+  printf '%dh %02dm %02ds' $((s/3600)) $(((s%3600)/60)) $((s%60))
+}
+
+# ---- defaults --------------------------------------------------------------
+CONTACTS=""
+PROT_FIRST=1
+PROT_LAST=167
+LIG_RES=""
+LIG_RESNAME="UNL"
+NFRAMES=5000
+TRIALS=3
+TEMP=298.15
+CLUST_EPSILON=2.0
+CLUST_SIEVE=10
+MIN_SYSTEMS=1
+GIST_TRIAL=1
+GIST_STRIDE=10
+PROLIF_JOBS=0
+PROLIF_TRIAL=1
+DO_GIST=1
+DO_DIHEDRAL=1
+FORCE=0
+
+POS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --contacts)      CONTACTS="$2"; shift ;;
+    --prot-first)    PROT_FIRST="$2"; shift ;;
+    --prot-last)     PROT_LAST="$2"; shift ;;
+    --lig-res)       LIG_RES="$2"; shift ;;
+    --lig-resname)   LIG_RESNAME="$2"; shift ;;
+    --nframes)       NFRAMES="$2"; shift ;;
+    --trials)        TRIALS="$2"; shift ;;
+    --temp)          TEMP="$2"; shift ;;
+    --clust-epsilon) CLUST_EPSILON="$2"; shift ;;
+    --clust-sieve)   CLUST_SIEVE="$2"; shift ;;
+    --min-systems)   MIN_SYSTEMS="$2"; shift ;;
+    --gist-trial)    GIST_TRIAL="$2"; shift ;;
+    --gist-stride)   GIST_STRIDE="$2"; shift ;;
+    --prolif-jobs)   PROLIF_JOBS="$2"; shift ;;
+    --prolif-trial)  PROLIF_TRIAL="$2"; shift ;;
+    --skip-gist)     DO_GIST=0 ;;
+    --skip-dihedral) DO_DIHEDRAL=0 ;;
+    --force)         FORCE=1 ;;
+    -*)              echo "ERROR: unknown option $1"; exit 1 ;;
+    *)               POS+=("$1") ;;
+  esac
+  shift
+done
+set -- "${POS[@]}"
+
+SYS="$1"
+[ -z "$SYS" ] && { echo "ERROR: need MAPPED_SYSTEM_DIR. See header for usage."; exit 1; }
+[ -d "$SYS" ] || { echo "ERROR: system dir not found: $SYS"; exit 1; }
+SYS="$(cd "$SYS" && pwd)"
+OUT="${2:-$SYS/analysis_output}"
+[ -z "$LIG_RES" ] && LIG_RES=$((PROT_LAST + 1))
+
+[ -z "$CONTACTS" ] && { echo "ERROR: --contacts <contacts_summary.csv> is required."; exit 1; }
+[ -f "$CONTACTS" ] || { echo "ERROR: contacts file not found: $CONTACTS"; exit 1; }
+
+# system name for the CSV (strip a trailing _mapped)
+SYSTEM_NAME="$(basename "$SYS")"
+SYSTEM_NAME="${SYSTEM_NAME%_mapped}"
+
+# shared input files (system-level, same for all trials)
+PRMTOP="$SYS/mdout.tleap/complex_solvated.prmtop"
+PDB="$SYS/mdout.tleap/complex_solvated.pdb"
+HMASS="$SYS/mdout.parmed/system_hmass.top"
+MOL2="$SYS/mdout.antechamber/ligand.mol2"
+for f in "$PRMTOP" "$PDB"; do
+  [ -f "$f" ] || { echo "ERROR: required input missing: $f"; exit 1; }
+done
+
+# contact residues (comma list) for the water mask; distance scripts read the CSV directly
+RESIDUES="$(python "$SCRIPTS/contacts_to_residues.py" "$CONTACTS" --min-systems "$MIN_SYSTEMS")" \
+  || { echo "ERROR: could not parse contact residues from $CONTACTS"; exit 1; }
+
+echo "=============================================================="
+echo " do_analysis : $SYSTEM_NAME"
+echo "   started    : $(date '+%Y-%m-%d %H:%M:%S')"
+echo "   system dir : $SYS"
+echo "   output dir : $OUT"
+echo "   trials     : $TRIALS   |  protein :$PROT_FIRST-$PROT_LAST  ligand :$LIG_RES ($LIG_RESNAME)"
+echo "   contacts   : $CONTACTS  (>=${MIN_SYSTEMS} systems -> $(echo $RESIDUES | tr ',' ' ' | wc -w) residues)"
+echo "   GIST       : trial $GIST_TRIAL, every ${GIST_STRIDE}th frame $([ $DO_GIST -eq 1 ] || echo '(SKIPPED)')"
+echo "   dihedral   : per trial $([ $DO_DIHEDRAL -eq 1 ] || echo '(SKIPPED)')"
+echo "   ProLIF     : $([ "$PROLIF_JOBS" -gt 0 ] 2>/dev/null && echo "trial $PROLIF_TRIAL, $PROLIF_JOBS cores" || echo 'skipped')"
+echo "=============================================================="
+
+mkdir -p "$OUT"
+
+# where per-step logs go for the current section; set before each block
+STEPLOGDIR="$OUT/logs"
+
+# should a step run? yes if its primary output is missing, or --force given.
+need () {  # $1 = primary output path
+  [ "$FORCE" -eq 1 ] && return 0
+  [ -e "$1" ] && return 1 || return 0
+}
+
+# run a labelled step: tee output to both terminal and a per-step log file;
+# warn (do not abort the whole system) if it fails.
+run_step () {
+  local label="$1"; shift
+  local logf; logf=$(printf '%s' "$label" | tr -cd '[:alnum:]._-')
+  mkdir -p "$STEPLOGDIR"
+  echo; echo ">> $label"
+  "$@" 2>&1 | tee "$STEPLOGDIR/${logf}.log"
+  local rc=${PIPESTATUS[0]}
+  [ "$rc" -ne 0 ] && echo "   [warn] step failed: $label  (log: $STEPLOGDIR/${logf}.log)"
+  return $rc
+}
+cpptraj_in () {  # $1 = input file
+  cpptraj -i "$1" || return 1
+}
+
+###############################################################################
+# SYSTEM-LEVEL (once): step a (dry docked reference) + step i (docked distance)
+###############################################################################
+STEPLOGDIR="$OUT/logs"
+if need "$OUT/docked_leap.pdb"; then
+  cat > "$OUT/_a_strip.in" <<EOF
+parm $PRMTOP
+trajin $PDB
+autoimage anchor :${PROT_FIRST}-${PROT_LAST}@CA
+strip :WAT
+strip :Na+
+strip :Cl-
+trajout $OUT/docked_leap.pdb
+go
+quit
+EOF
+  run_step "[a] dry docked reference structure" cpptraj_in "$OUT/_a_strip.in"
+else
+  echo; echo ">> [a] skip (docked_leap.pdb exists)"
+fi
+
+if need "$OUT/docked_distances.txt"; then
+  run_step "[i] docked-pose distance (Docked_distance)" \
+    python "$SCRIPTS/get_distance.py" --pdb "$OUT/docked_leap.pdb" \
+        --contacts "$CONTACTS" --min-systems "$MIN_SYSTEMS" \
+        --lig-resname "$LIG_RESNAME" --out "$OUT/docked_distances.txt"
+else
+  echo; echo ">> [i] skip (docked_distances.txt exists)"
+fi
+
+###############################################################################
+# PER-TRIAL pipeline
+###############################################################################
+for t in $(seq 1 "$TRIALS"); do
+  echo; echo "############## TRIAL $t ##############"
+  TDIR="$OUT/trial_$t"
+  mkdir -p "$TDIR/Clustering" "$TDIR/mmgbsa"
+  STEPLOGDIR="$TDIR/logs"
+  MDNC="$SYS/trial_$t/mdout.md/md.nc"
+  if [ ! -e "$MDNC" ]; then
+    MDNC=$(ls "$SYS/trial_$t/mdout.md/"*.nc 2>/dev/null | head -1)
+  fi
+  if [ ! -e "$MDNC" ]; then
+    echo "   [warn] no trajectory for trial $t ($SYS/trial_$t/mdout.md/md.nc) -- skipping trial."
+    continue
+  fi
+
+  # ---- step b: strip trajectory -> dry protein.nc + protein.top -----------
+  if need "$TDIR/protein.nc"; then
+    cat > "$TDIR/_b_strip2.in" <<EOF
+parm $PRMTOP
+trajin $MDNC 1 $NFRAMES
+autoimage anchor :${PROT_FIRST}-${PROT_LAST}@CA
+strip :WAT
+strip :Na+
+strip :Cl-
+trajout $TDIR/protein.nc
+go
+clear all
+parm $PRMTOP
+parmstrip :WAT
+parmstrip :Na+
+parmstrip :Cl-
+parmwrite out $TDIR/protein.top
+go
+quit
+EOF
+    run_step "[b] strip trajectory" cpptraj_in "$TDIR/_b_strip2.in"
+  else echo; echo ">> [b] skip (protein.nc exists)"; fi
+
+  # ---- step c: RMSD (protein + ligand vs docked reference) ----------------
+  if need "$TDIR/lig_rmsd.out"; then
+    cat > "$TDIR/_c_rmsd.in" <<EOF
+parm $TDIR/protein.top
+trajin $TDIR/protein.nc 1 $NFRAMES
+parm $OUT/docked_leap.pdb
+reference $OUT/docked_leap.pdb parm $OUT/docked_leap.pdb
+rms reference :${PROT_FIRST}-${PROT_LAST}@CA,C,N :${PROT_FIRST}-${PROT_LAST}@CA,C,N out $TDIR/protein_rmsd.out
+rms reference :${LIG_RES} :${LIG_RES} out $TDIR/lig_rmsd.out nofit
+go
+quit
+EOF
+    run_step "[c] RMSD" cpptraj_in "$TDIR/_c_rmsd.in"
+  else echo; echo ">> [c] skip (lig_rmsd.out exists)"; fi
+
+  # ---- step d: RMSF (ligand flexibility) ----------------------------------
+  if need "$TDIR/rmsf.out"; then
+    cat > "$TDIR/_d_rmsf.in" <<EOF
+parm $TDIR/protein.top
+trajin $TDIR/protein.nc
+rms first :${LIG_RES}
+atomicfluct :${LIG_RES} out $TDIR/rmsf.out
+go
+quit
+EOF
+    run_step "[d] RMSF" cpptraj_in "$TDIR/_d_rmsf.in"
+  else echo; echo ">> [d] skip (rmsf.out exists)"; fi
+
+  # ---- step e1: clustering -------------------------------------------------
+  if need "$TDIR/Clustering/unique.c0.pdb"; then
+    cat > "$TDIR/_e1_cluster.in" <<EOF
+parm $TDIR/protein.top
+trajin $TDIR/protein.nc 1 $NFRAMES
+rms first :${PROT_FIRST}-${PROT_LAST}@CA,CB out $TDIR/trajrmsd.dat
+cluster hieragglo epsilon $CLUST_EPSILON linkage rms :${LIG_RES} nofit sieve $CLUST_SIEVE summary $TDIR/Clustering/summary singlerepout $TDIR/Clustering/representative repout $TDIR/Clustering/unique repfmt pdb clusterout $TDIR/Clustering/clusttraj clusterfmt netcdf avgout $TDIR/Clustering/avg avgfmt pdb out $TDIR/Clustering/frame_vs_cluster.txt
+go
+quit
+EOF
+    run_step "[e1] clustering" cpptraj_in "$TDIR/_e1_cluster.in"
+  else echo; echo ">> [e1] skip (unique.c0.pdb exists)"; fi
+
+  # ---- step e2: RMSD of top cluster representative ------------------------
+  if need "$TDIR/lig_clustering_rmsd.out"; then
+    cat > "$TDIR/_e2_clustrmsd.in" <<EOF
+parm $TDIR/protein.top
+trajin $TDIR/Clustering/unique.c0.pdb
+parm $OUT/docked_leap.pdb
+reference $OUT/docked_leap.pdb parm $OUT/docked_leap.pdb
+rms reference :${PROT_FIRST}-${PROT_LAST}@CA,C,N :${PROT_FIRST}-${PROT_LAST}@CA,C,N out $TDIR/protein_clustering_rmsd.out
+rms reference :${LIG_RES} :${LIG_RES} out $TDIR/lig_clustering_rmsd.out nofit
+go
+quit
+EOF
+    run_step "[e2] top-cluster RMSD" cpptraj_in "$TDIR/_e2_clustrmsd.in"
+  else echo; echo ">> [e2] skip (lig_clustering_rmsd.out exists)"; fi
+
+  # ---- step e3: MMGBSA (slowest step) -------------------------------------
+  if need "$TDIR/mmgbsa/FINAL_RESULTS_MMPBSA.dat"; then
+    if [ -f "$HMASS" ] && [ -e "$TDIR/Clustering/clusttraj.c0" ]; then
+      mkdir -p "$STEPLOGDIR"
+      echo; echo ">> [e3] MMGBSA (slowest step)"
+      cp "$HMASS" "$TDIR/mmgbsa/system_hmass.top"
+      ( cd "$TDIR/mmgbsa" && \
+        ante-MMPBSA.py -p system_hmass.top -m :${PROT_FIRST}-${PROT_LAST} -s :WAT,Na+,Cl- \
+            -c com.prmtop -r rec.prmtop -l ligand.prmtop --radii mbondi3 && \
+        python "$(which MMPBSA.py)" -O -i "$SCRIPTS/mmpbsa.in" \
+            -o FINAL_RESULTS_MMPBSA.dat \
+            -cp com.prmtop -rp rec.prmtop -lp ligand.prmtop \
+            -y ../Clustering/clusttraj.c0 ) 2>&1 | tee "$STEPLOGDIR/e3_MMGBSA.log"
+      [ "${PIPESTATUS[0]}" -ne 0 ] && echo "   [warn] MMGBSA failed for trial $t"
+    else
+      echo "   [warn] skipping MMGBSA (missing hmass topology or clusttraj.c0)"
+    fi
+  else echo; echo ">> [e3] skip MMGBSA (FINAL_RESULTS_MMPBSA.dat exists)"; fi
+
+  # ---- step f: active-site (contact-residue) water count -------------------
+  if need "$TDIR/water.dat"; then
+    cat > "$TDIR/_f_water.in" <<EOF
+parm $PRMTOP
+trajin $MDNC 1 $NFRAMES
+watershell :${RESIDUES} out $TDIR/water.dat lower 3
+go
+quit
+EOF
+    run_step "[f] water count" cpptraj_in "$TDIR/_f_water.in"
+  else echo; echo ">> [f] skip (water.dat exists)"; fi
+
+  # ---- step g: H-bonds (top cluster rep) -----------------------------------
+  if need "$TDIR/hbond_counts.txt"; then
+    run_step "[g] H-bonds" \
+      python "$SCRIPTS/get_hbond.py" --pdb "$TDIR/Clustering/unique.c0.pdb" \
+          --out "$TDIR/hbond_counts.txt"
+  else echo; echo ">> [g] skip (hbond_counts.txt exists)"; fi
+
+  # ---- step h: distance (MD top cluster rep) -------------------------------
+  if need "$TDIR/avg_distances.txt"; then
+    run_step "[h] MD-pose distance (Distance)" \
+      python "$SCRIPTS/get_distance.py" --pdb "$TDIR/Clustering/unique.c0.pdb" \
+          --contacts "$CONTACTS" --min-systems "$MIN_SYSTEMS" \
+          --lig-resname "$LIG_RESNAME" --out "$TDIR/avg_distances.txt"
+  else echo; echo ">> [h] skip (avg_distances.txt exists)"; fi
+
+  # ---- step j: collect MMGBSA energy --------------------------------------
+  if need "$TDIR/avg_energies.dat"; then
+    run_step "[j] collect energy" \
+      python "$SCRIPTS/get_energies.py" \
+          --mmgbsa "$TDIR/mmgbsa/FINAL_RESULTS_MMPBSA.dat" \
+          --out "$TDIR/avg_energies.dat"
+  else echo; echo ">> [j] skip (avg_energies.dat exists)"; fi
+
+  # ---- dihedral entropy (per trial) ---------------------------------------
+  if [ "$DO_DIHEDRAL" -eq 1 ]; then
+    if need "$TDIR/dihedral_entropy/dihedral_entropy_summary.csv"; then
+      if [ -f "$MOL2" ]; then
+        run_step "[dihedral] entropy" \
+          python "$SCRIPTS/dihedral_entropy.py" \
+              --prmtop "$TDIR/protein.top" --traj "$TDIR/protein.nc" \
+              --mol2 "$MOL2" --outdir "$TDIR/dihedral_entropy" \
+              --temp "$TEMP" --nframes "$NFRAMES"
+      else
+        echo "   [warn] skipping dihedral entropy (missing $MOL2)"
+      fi
+    else echo; echo ">> [dihedral] skip (summary exists)"; fi
+  fi
+
+  # ---- ProLIF (optional; not in CSV) --------------------------------------
+  if [ "$PROLIF_JOBS" -gt 0 ] 2>/dev/null && [ "$t" -eq "$PROLIF_TRIAL" ]; then
+    if need "$TDIR/prolif/fingerprint.pkl"; then
+      run_step "[prolif] fingerprint ($PROLIF_JOBS cores)" \
+        python "$SCRIPTS/run_prolif.py" --base "$TDIR" \
+            --out "$TDIR/prolif" --lig "resname $LIG_RESNAME" --n_jobs "$PROLIF_JOBS"
+    else echo; echo ">> [prolif] skip (fingerprint.pkl exists)"; fi
+  fi
+done
+
+###############################################################################
+# GIST (one trial, strided) — decoupled and fast
+###############################################################################
+if [ "$DO_GIST" -eq 1 ]; then
+  GNC="$SYS/trial_$GIST_TRIAL/mdout.md/md.nc"
+  [ -e "$GNC" ] || GNC=$(ls "$SYS/trial_$GIST_TRIAL/mdout.md/"*.nc 2>/dev/null | head -1)
+  if [ ! -e "$GNC" ]; then
+    echo "   [warn] skipping GIST (no trajectory for trial $GIST_TRIAL)"
+  elif need "$OUT/gist/final_results_gist_water.txt"; then
+    echo; echo ">> [GIST] trial $GIST_TRIAL, every ${GIST_STRIDE}th frame"
+    bash "$SCRIPTS/run_gist.sh" "$SYS" --traj "$GNC" \
+        --outdir "$OUT/gist" --stride "$GIST_STRIDE" --foreground \
+      || echo "   [warn] GIST failed"
+  else
+    echo; echo ">> [GIST] skip (final_results_gist_water.txt exists)"
+  fi
+fi
+
+###############################################################################
+# COMBINE -> CSVs
+###############################################################################
+echo; echo ">> [combine] building CSV tables"
+python "$SCRIPTS/combine_features.py" --system "$SYSTEM_NAME" \
+    --out-dir "$OUT" --trials "$TRIALS"
+
+ELAPSED=$(( $(date +%s) - START_TS ))
+echo
+echo "=============================================================="
+echo " DONE: $SYSTEM_NAME"
+echo "   $OUT/${SYSTEM_NAME}_features.csv          (human-readable, 2 tables)"
+echo "   $OUT/${SYSTEM_NAME}_features_numeric.csv  (flat numeric, for ML)"
+echo "   finished   : $(date '+%Y-%m-%d %H:%M:%S')"
+echo "   total time : $(fmt_elapsed $ELAPSED)  (${ELAPSED}s)"
+echo "=============================================================="
