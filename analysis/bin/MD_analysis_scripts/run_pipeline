@@ -1,0 +1,162 @@
+#!/bin/bash
+###############################################################################
+# run_pipeline  -  map a system (or every system in a parent folder) and run the
+#                  full MD analysis (do_analysis) on it.
+#
+# Combines map_system.sh + do_analysis into one entry point.
+#
+# TWO MODES
+#   Single system (runs locally, here and now):
+#     bash run_pipeline <SYSTEM_FOLDER> <DEST> --contacts CSV [opts]
+#       SYSTEM_FOLDER : one Arup system_* folder (source, e.g. in brave)
+#       DEST          : where the mapped copy + analysis outputs go
+#
+#   All systems in a parent folder (submitted to SLURM, one job per system):
+#     bash run_pipeline <PARENT_FOLDER> <DEST> --contacts CSV --all [opts]
+#       PARENT_FOLDER : folder containing many system_* subfolders
+#
+# OPTIONS
+#   --contacts CSV     reuse an existing contacts_summary.csv. OPTIONAL: if omitted,
+#                      contacts are computed per system after mapping (see --cutoff),
+#                      so this script does map -> find contacts -> analyze in one go.
+#   --contact-distance A   ligand-to-residue distance (Angstrom) for picking
+#                          contact residues when computing them  [3.0]
+#                          (alias: --cutoff)
+#   --all              treat SRC as a parent folder -> SLURM array over its systems
+#   --cores N          cores per system (= SLURM --cpus-per-task AND ProLIF jobs)  [4]
+#   --partition NAME   SLURM partition                                     [pxproc]
+#   --time HH:MM:SS    SLURM wall-time per system                        [04:00:00]
+#   --max-parallel N   cap how many array tasks run at once (0 = no cap)        [0]
+#   passthrough to do_analysis: --skip-mmgbsa --skip-gist --skip-dihedral --force
+#     (e.g. skip the slow steps for a first pass)
+#
+# The mapping uses symlinks (map_system.sh) — no data is copied. do_analysis is
+# resumable, so re-running skips finished steps.
+###############################################################################
+set -u
+SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+CONTACTS=""; ALL=0; CORES=4; PARTITION="pxproc"; TIME="04:00:00"; MAXPAR=0; CUTOFF=3.0
+PASS=(); POS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --contacts)          CONTACTS="$2"; shift ;;
+    --contact-distance|--cutoff)  CUTOFF="$2"; shift ;;
+    --all)           ALL=1 ;;
+    --cores)         CORES="$2"; shift ;;
+    --partition)     PARTITION="$2"; shift ;;
+    --time)          TIME="$2"; shift ;;
+    --max-parallel)  MAXPAR="$2"; shift ;;
+    --skip-mmgbsa|--skip-gist|--skip-dihedral|--force) PASS+=("$1") ;;
+    -*)              echo "ERROR: unknown option $1"; exit 1 ;;
+    *)               POS+=("$1") ;;
+  esac
+  shift
+done
+set -- "${POS[@]}"
+SRC="${1:-}"; DEST="${2:-}"
+if [ -z "$SRC" ] || [ -z "$DEST" ]; then
+  echo "usage: run_pipeline <SRC> <DEST> --contacts CSV [--all] [opts]  (see header)"
+  exit 1
+fi
+[ -d "$SRC" ] || { echo "ERROR: source not found: $SRC"; exit 1; }
+SRC="$(cd "$SRC" && pwd)"
+mkdir -p "$DEST"; DEST="$(cd "$DEST" && pwd)"
+# --contacts is OPTIONAL: if given, reuse that CSV; if not, contacts are computed
+# per system (at --cutoff) after mapping.
+if [ -n "$CONTACTS" ]; then
+  [ -f "$CONTACTS" ] || { echo "ERROR: contacts file not found: $CONTACTS"; exit 1; }
+  CONTACTS="$(cd "$(dirname "$CONTACTS")" && pwd)/$(basename "$CONTACTS")"
+fi
+
+# --------------------------------------------------------------------------- #
+#  map one system then analyze it (single mode AND each SLURM task use this)
+# --------------------------------------------------------------------------- #
+map_and_analyze () {
+  local sys="$1" name mapped
+  name="$(basename "$sys")"
+  mapped="$DEST/${name}_mapped"
+  if [ ! -d "$mapped" ] || [ -z "$(ls -A "$mapped" 2>/dev/null)" ]; then
+    echo ">> mapping $name -> $mapped"
+    bash "$SCRIPTS/map_system.sh" "$sys" "$DEST" || { echo "ERROR: map failed: $name"; return 1; }
+  else
+    echo ">> $name already mapped ($mapped) — reusing"
+  fi
+
+  # contacts: reuse the given CSV, else compute per-system (at --cutoff)
+  local contacts="$CONTACTS"
+  if [ -z "$contacts" ]; then
+    contacts="$mapped/Ligand_residue_contacts/contacts_summary.csv"
+    if [ ! -f "$contacts" ]; then
+      echo ">> finding contact residues (${CUTOFF} A) for $name"
+      python "$SCRIPTS/find_contact_residues.py" "$mapped" "$mapped" \
+             --system-dir "$mapped" --cutoff "$CUTOFF" \
+        || { echo "ERROR: contact finding failed: $name"; return 1; }
+    else
+      echo ">> contacts already exist for $name — reusing"
+    fi
+  fi
+
+  echo ">> analyzing $name"
+  bash "$SCRIPTS/do_analysis" "$mapped" --contacts "$contacts" \
+       --prolif-jobs "$CORES" ${PASS[@]+"${PASS[@]}"}
+}
+
+# --------------------------------------------------------------------------- #
+#  single mode
+# --------------------------------------------------------------------------- #
+if [ "$ALL" -eq 0 ]; then
+  map_and_analyze "$SRC"
+  exit $?
+fi
+
+# --------------------------------------------------------------------------- #
+#  all mode -> SLURM array (one task per system_*)
+# --------------------------------------------------------------------------- #
+mapfile -t SYSLIST < <(find "$SRC" -maxdepth 1 -mindepth 1 -type d -name 'system_*' | sort)
+N=${#SYSLIST[@]}
+[ "$N" -eq 0 ] && { echo "ERROR: no system_* folders in $SRC"; exit 1; }
+
+mkdir -p "$DEST/slurm_logs"
+LIST="$DEST/slurm_logs/systems.list"
+printf '%s\n' "${SYSLIST[@]}" > "$LIST"
+SB="$DEST/slurm_logs/submit_pipeline.sbatch"
+ARR="0-$((N-1))"
+if [ "$MAXPAR" -gt 0 ] 2>/dev/null; then ARR="${ARR}%${MAXPAR}"; fi
+
+# each task reuses a shared contacts CSV if one was given, else computes its own
+if [ -n "$CONTACTS" ]; then CONTACT_ARG="--contacts \"$CONTACTS\""
+else CONTACT_ARG="--cutoff $CUTOFF"; fi
+
+cat > "$SB" <<EOF
+#!/bin/bash
+#SBATCH --job-name=mdpipe
+#SBATCH --partition=$PARTITION
+#SBATCH --cpus-per-task=$CORES
+#SBATCH --time=$TIME
+#SBATCH --array=$ARR
+#SBATCH --output=$DEST/slurm_logs/%A_%a.out
+set -e
+source /home/sw/miniforge/etc/profile.d/conda.sh
+conda activate amber
+SYS=\$(sed -n "\$((SLURM_ARRAY_TASK_ID + 1))p" "$LIST")
+echo "task \$SLURM_ARRAY_TASK_ID  ->  \$SYS"
+bash "$SCRIPTS/run_pipeline" "\$SYS" "$DEST" $CONTACT_ARG \\
+     --cores $CORES ${PASS[*]}
+EOF
+
+echo "=============================================================="
+echo " SLURM array prepared for $N systems"
+echo "   source parent : $SRC"
+echo "   destination   : $DEST"
+echo "   cores/system  : $CORES   partition: $PARTITION   time: $TIME"
+echo "   array         : $ARR"
+echo "   sbatch file   : $SB"
+echo "   systems list  : $LIST"
+echo "=============================================================="
+if command -v sbatch >/dev/null 2>&1; then
+  sbatch "$SB"
+else
+  echo "sbatch not on this node. Submit from a SLURM login node:"
+  echo "    sbatch $SB"
+fi

@@ -6,7 +6,10 @@
 #   * original analysis (steps a-l) for EACH trial  -> top CSV table
 #   * dihedral entropy for EACH trial               -> bottom CSV table (2a)
 #   * GIST water thermodynamics for ONE trial, strided (fast) -> bottom (2b)
-#   * ProLIF (optional, the only multi-core step)   -> its own folder, not in CSV
+#   * ProLIF (optional, multi-core) on EVERY trial  -> trial_N/prolif/
+#     then event detection (prolif_events.py, --cost both) on each trial's
+#     ProLIF output -> trial_N/prolif/{Bernoulli,Gaussian}/ with events,
+#     event->cluster association, Jaccard, dendrogram, interactive HTMLs
 #   * combine everything -> <system>_features.csv (+ numeric version)
 #
 # PORTABLE: no user-specific paths are hardcoded. Point it at any mapped system
@@ -33,9 +36,9 @@
 #   --min-systems   N   contact residue must appear in >=N systems (default 1)
 #   --gist-trial    N   which trial to run GIST on        (default 1)
 #   --gist-stride   N   GIST: use every Nth frame         (default 10)
-#   --prolif-jobs   N   run ProLIF with N cores (0 = skip) (default 0)
-#   --prolif-trial  N   which trial to run ProLIF on       (default 1)
-#   --skip-gist         do not run GIST
+#   --prolif-jobs   N   run ProLIF with N cores on EVERY trial (0 = skip) (def 0)
+#   --skip-gist         do not run GIST (code stays; just skipped)
+#   --skip-mmgbsa       do not run MMGBSA (code stays; just skipped)
 #   --skip-dihedral     do not run dihedral entropy
 #   --force             recompute every step even if outputs already exist
 #                       (default: skip steps whose output is already present,
@@ -75,6 +78,7 @@ PROLIF_JOBS=0
 PROLIF_TRIAL=1
 DO_GIST=1
 DO_DIHEDRAL=1
+DO_MMGBSA=1
 FORCE=0
 
 POS=()
@@ -97,6 +101,7 @@ while [ $# -gt 0 ]; do
     --prolif-trial)  PROLIF_TRIAL="$2"; shift ;;
     --skip-gist)     DO_GIST=0 ;;
     --skip-dihedral) DO_DIHEDRAL=0 ;;
+    --skip-mmgbsa)   DO_MMGBSA=0 ;;
     --force)         FORCE=1 ;;
     -*)              echo "ERROR: unknown option $1"; exit 1 ;;
     *)               POS+=("$1") ;;
@@ -139,9 +144,10 @@ echo "   system dir : $SYS"
 echo "   output dir : $OUT"
 echo "   trials     : $TRIALS   |  protein :$PROT_FIRST-$PROT_LAST  ligand :$LIG_RES ($LIG_RESNAME)"
 echo "   contacts   : $CONTACTS  (>=${MIN_SYSTEMS} systems -> $(echo $RESIDUES | tr ',' ' ' | wc -w) residues)"
+echo "   MMGBSA     : $([ $DO_MMGBSA -eq 1 ] && echo 'per trial' || echo '(SKIPPED)')"
 echo "   GIST       : trial $GIST_TRIAL, every ${GIST_STRIDE}th frame $([ $DO_GIST -eq 1 ] || echo '(SKIPPED)')"
 echo "   dihedral   : per trial $([ $DO_DIHEDRAL -eq 1 ] || echo '(SKIPPED)')"
-echo "   ProLIF     : $([ "$PROLIF_JOBS" -gt 0 ] 2>/dev/null && echo "trial $PROLIF_TRIAL, $PROLIF_JOBS cores" || echo 'skipped')"
+echo "   ProLIF     : $([ "$PROLIF_JOBS" -gt 0 ] 2>/dev/null && echo "all trials, $PROLIF_JOBS cores" || echo 'skipped')"
 echo "=============================================================="
 
 mkdir -p "$OUT"
@@ -298,7 +304,9 @@ EOF
   else echo; echo ">> [e2] skip (lig_clustering_rmsd.out exists)"; fi
 
   # ---- step e3: MMGBSA (slowest step) -------------------------------------
-  if need "$TDIR/mmgbsa/FINAL_RESULTS_MMPBSA.dat"; then
+  if [ "$DO_MMGBSA" -eq 0 ]; then
+    echo; echo ">> [e3] MMGBSA -- SKIPPED (--skip-mmgbsa)"
+  elif need "$TDIR/mmgbsa/FINAL_RESULTS_MMPBSA.dat"; then
     if [ -f "$HMASS" ] && [ -e "$TDIR/Clustering/clusttraj.c0" ]; then
       mkdir -p "$STEPLOGDIR"
       echo; echo ">> [e3] MMGBSA (slowest step)"
@@ -344,7 +352,9 @@ EOF
   else echo; echo ">> [h] skip (avg_distances.txt exists)"; fi
 
   # ---- step j: collect MMGBSA energy --------------------------------------
-  if need "$TDIR/avg_energies.dat"; then
+  if [ "$DO_MMGBSA" -eq 0 ]; then
+    echo; echo ">> [j] collect energy -- SKIPPED (--skip-mmgbsa)"
+  elif need "$TDIR/avg_energies.dat"; then
     run_step "[j] collect energy" \
       python "$SCRIPTS/get_energies.py" \
           --mmgbsa "$TDIR/mmgbsa/FINAL_RESULTS_MMPBSA.dat" \
@@ -366,13 +376,24 @@ EOF
     else echo; echo ">> [dihedral] skip (summary exists)"; fi
   fi
 
-  # ---- ProLIF (optional; not in CSV) --------------------------------------
-  if [ "$PROLIF_JOBS" -gt 0 ] 2>/dev/null && [ "$t" -eq "$PROLIF_TRIAL" ]; then
+  # ---- ProLIF (optional; not in CSV) — runs on EVERY trial ----------------
+  if [ "$PROLIF_JOBS" -gt 0 ] 2>/dev/null; then
     if need "$TDIR/prolif/fingerprint.pkl"; then
-      run_step "[prolif] fingerprint ($PROLIF_JOBS cores)" \
+      run_step "[prolif] fingerprint trial $t ($PROLIF_JOBS cores)" \
         python "$SCRIPTS/run_prolif.py" --base "$TDIR" \
             --out "$TDIR/prolif" --lig "resname $LIG_RESNAME" --n_jobs "$PROLIF_JOBS"
-    else echo; echo ">> [prolif] skip (fingerprint.pkl exists)"; fi
+    else echo; echo ">> [prolif] skip trial $t (fingerprint.pkl exists)"; fi
+
+    # ---- event detection on this trial's ProLIF output (both costs) -------
+    if [ -f "$TDIR/prolif/interactions_per_frame.csv" ]; then
+      if need "$TDIR/prolif/Bernoulli/events.csv"; then
+        run_step "[events] detection trial $t (bernoulli+gaussian)" \
+          python "$SCRIPTS/prolif_events.py" \
+              --prolif "$TDIR/prolif/interactions_per_frame.csv" \
+              --clusters "$TDIR/Clustering/frame_vs_cluster.txt" \
+              --out-dir "$TDIR/prolif" --cost both
+      else echo; echo ">> [events] skip trial $t (Bernoulli/events.csv exists)"; fi
+    fi
   fi
 done
 
