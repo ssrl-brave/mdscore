@@ -103,6 +103,10 @@ def main():
         df = fp.to_dataframe()
 
     # ---- tabular results ----
+    # frame index -> 1-based (everything downstream is 1-based; only Arup's
+    # cluster NUMBERS stay as-is).
+    df.index = df.index + 1
+    df.index.name = "Frame"
     csv_frames = os.path.join(out, "interactions_per_frame.csv")
     df.to_csv(csv_frames)
     print(f"\nwrote {csv_frames}  ({df.shape[0]} frames x {df.shape[1]} interaction columns)")

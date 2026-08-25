@@ -23,11 +23,23 @@
 #                          contact residues when computing them  [3.0]
 #                          (alias: --cutoff)
 #   --all              treat SRC as a parent folder -> SLURM array over its systems
+#   --systems-list F   (with --all) run ONLY the systems whose full paths are
+#                      listed in file F (one per line), instead of every system_*
+#                      under SRC. Use to run a chosen subset of a big parent folder.
+#   --slurm            submit ONE system (SRC) to SLURM (the script runs sbatch
+#                      for you — you never type sbatch). Needs --partition.
 #   --cores N          cores per system (= SLURM --cpus-per-task AND ProLIF jobs)  [4]
-#   --partition NAME   SLURM partition                                     [pxproc]
-#   --time HH:MM:SS    SLURM wall-time per system                        [04:00:00]
+#   --partition NAME   SLURM partition — REQUIRED for --all, cluster-specific
+#                      (e.g. cc12, pxproc, debug). Not hardcoded.
+#   --time HH:MM:SS    SLURM wall-time per system                        [12:00:00]
 #   --max-parallel N   cap how many array tasks run at once (0 = no cap)        [0]
-#   passthrough to do_analysis: --skip-mmgbsa --skip-gist --skip-dihedral --force
+#   --env-setup "CMD"  command each SLURM task runs to set up the env. Usually
+#                      NOT needed: activate your conda env before running and the
+#                      jobs inherit it (sbatch --export=ALL). Use only if your
+#                      cluster does not export the environment, e.g.
+#                      --env-setup "source ~/miniforge/etc/profile.d/conda.sh && conda activate amber"
+#   passthrough to do_analysis: --skip-gist --skip-dihedral --skip-event-mmgbsa
+#     --force --event-residues STR --event-residues-file FILE --event-mmgbsa-method M
 #     (e.g. skip the slow steps for a first pass)
 #
 # The mapping uses symlinks (map_system.sh) — no data is copied. do_analysis is
@@ -36,18 +48,23 @@
 set -u
 SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-CONTACTS=""; ALL=0; CORES=4; PARTITION="pxproc"; TIME="04:00:00"; MAXPAR=0; CUTOFF=3.0
+CONTACTS=""; ALL=0; SLURM=0; CORES=4; PARTITION=""; TIME="12:00:00"; MAXPAR=0; CUTOFF=3.0
+ENV_SETUP=""; SYSLIST_FILE=""
 PASS=(); POS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --contacts)          CONTACTS="$2"; shift ;;
     --contact-distance|--cutoff)  CUTOFF="$2"; shift ;;
     --all)           ALL=1 ;;
+    --systems-list)  SYSLIST_FILE="$2"; shift ;;
+    --slurm)         SLURM=1 ;;
     --cores)         CORES="$2"; shift ;;
     --partition)     PARTITION="$2"; shift ;;
     --time)          TIME="$2"; shift ;;
     --max-parallel)  MAXPAR="$2"; shift ;;
-    --skip-mmgbsa|--skip-gist|--skip-dihedral|--force) PASS+=("$1") ;;
+    --env-setup)     ENV_SETUP="$2"; shift ;;
+    --skip-gist|--skip-dihedral|--force|--skip-event-mmgbsa) PASS+=("$1") ;;
+    --event-residues|--event-residues-file|--event-mmgbsa-method) PASS+=("$1" "$2"); shift ;;
     -*)              echo "ERROR: unknown option $1"; exit 1 ;;
     *)               POS+=("$1") ;;
   esac
@@ -103,19 +120,50 @@ map_and_analyze () {
 }
 
 # --------------------------------------------------------------------------- #
-#  single mode
+#  LOCAL single-system mode (neither --all nor --slurm): run here, now
 # --------------------------------------------------------------------------- #
-if [ "$ALL" -eq 0 ]; then
+if [ "$ALL" -eq 0 ] && [ "$SLURM" -eq 0 ]; then
   map_and_analyze "$SRC"
   exit $?
 fi
 
 # --------------------------------------------------------------------------- #
-#  all mode -> SLURM array (one task per system_*)
+#  SLURM mode -> submit a job array (auto sbatch; you never type sbatch)
+#    --slurm : SRC is ONE system folder      -> 1-task array
+#    --all   : SRC is a PARENT of system_*   -> one task per system
 # --------------------------------------------------------------------------- #
-mapfile -t SYSLIST < <(find "$SRC" -maxdepth 1 -mindepth 1 -type d -name 'system_*' | sort)
+if [ -z "$PARTITION" ]; then
+  echo "ERROR: --partition is required for SLURM runs (--all / --slurm)."
+  echo "       e.g. --partition cc12   (or pxproc, debug — ask your admin)."
+  exit 1
+fi
+
+if [ "$ALL" -eq 1 ]; then
+  if [ -n "$SYSLIST_FILE" ]; then
+    [ -f "$SYSLIST_FILE" ] || { echo "ERROR: --systems-list file not found: $SYSLIST_FILE"; exit 1; }
+    mapfile -t SYSLIST < <(grep -v '^[[:space:]]*$' "$SYSLIST_FILE" | sort -u)
+    for s in "${SYSLIST[@]}"; do
+      [ -d "$s" ] || { echo "ERROR: listed system not found: $s"; exit 1; }
+    done
+    echo ">> using ${#SYSLIST[@]} systems from list: $SYSLIST_FILE"
+  else
+    mapfile -t SYSLIST < <(find "$SRC" -maxdepth 1 -mindepth 1 -type d -name 'system_*' | sort)
+  fi
+else
+  SYSLIST=("$SRC")           # --slurm: the single system folder given as SRC
+fi
 N=${#SYSLIST[@]}
 [ "$N" -eq 0 ] && { echo "ERROR: no system_* folders in $SRC"; exit 1; }
+
+# Environment: SLURM inherits the environment active at submit time (sbatch
+# --export=ALL, the default), so ACTIVATE YOUR CONDA ENV BEFORE running this and
+# the jobs use it automatically — no conda path is baked in. If your cluster
+# does not export the environment, pass --env-setup "source /path/conda.sh && conda activate ENV".
+if [ -n "$ENV_SETUP" ]; then
+  ENV_LINE="$ENV_SETUP"
+else
+  ENV_LINE="# environment inherited from the submitting shell (activate your env before running)"
+fi
 
 mkdir -p "$DEST/slurm_logs"
 LIST="$DEST/slurm_logs/systems.list"
@@ -135,10 +183,10 @@ cat > "$SB" <<EOF
 #SBATCH --cpus-per-task=$CORES
 #SBATCH --time=$TIME
 #SBATCH --array=$ARR
+#SBATCH --export=ALL
 #SBATCH --output=$DEST/slurm_logs/%A_%a.out
 set -e
-source /home/sw/miniforge/etc/profile.d/conda.sh
-conda activate amber
+$ENV_LINE
 SYS=\$(sed -n "\$((SLURM_ARRAY_TASK_ID + 1))p" "$LIST")
 echo "task \$SLURM_ARRAY_TASK_ID  ->  \$SYS"
 bash "$SCRIPTS/run_pipeline" "\$SYS" "$DEST" $CONTACT_ARG \\

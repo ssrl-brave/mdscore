@@ -190,6 +190,24 @@ def label_events(signal, segs, frames, residues, tau=None):
     return events, tau
 
 
+def merge_adjacent(events):
+    """Merge consecutive events with the SAME residue set that are frame-contiguous
+    into one event -- a new event should start only when the residue SET changes.
+    (PELT can place change-points inside a constant-set stretch from per-frame
+    fluctuations, splitting one real event into several.)"""
+    if not events:
+        return events
+    merged = [dict(events[0])]
+    for ev in events[1:]:
+        prev = merged[-1]
+        if ev["residues"] == prev["residues"] and ev["start_frame"] == prev["end_frame"] + 1:
+            prev["end_frame"] = ev["end_frame"]
+            prev["duration"] = prev["end_frame"] - prev["start_frame"] + 1
+        else:
+            merged.append(dict(ev))
+    return merged
+
+
 def add_recurrence(events):
     groups, order = {}, []
     for ev in events:
@@ -455,7 +473,7 @@ function render(){
  rows.forEach((rc,i)=>{const [r,it]=rc;const d=byType[it]||(byType[it]={x:[],y:[],t:[]});
    for(const f of DATA.res_data[r][it]){d.x.push(f);d.y.push(i);d.t.push(r+" | "+it+" | frame "+f);}});
  const traces=[];for(const it in byType){const d=byType[it];
-   traces.push({x:d.x,y:d.y,text:d.t,mode:"markers",type:"scattergl",name:it,hoverinfo:"text",
+   traces.push({x:d.x,y:d.y,text:d.t,mode:"markers",type:"scatter",name:it,hoverinfo:"text",
      marker:{symbol:"line-ns",size:7,line:{width:1.4},color:(DATA.colors[it]||DATA.default_color)}});}
  const rowsByRes={};rows.forEach((rc,i)=>{(rowsByRes[rc[0]]=rowsByRes[rc[0]]||[]).push(i);});
  const shapes=[],annos=[];
@@ -483,13 +501,17 @@ render();
 # =========================================================================== #
 #  interactive explorer HTML (events / clusters / groups + Jaccard heatmap)
 # =========================================================================== #
-def write_explorer_html(evs, cluster_map, offset, M, out_path, title):
-    n = max(cluster_map) if cluster_map else (max((e["end"] for e in evs), default=0) + 1)
-    cluster_of = [None] * n
+def write_explorer_html(evs, cluster_map, M, out_path, title):
+    # Frames are already in cpptraj (1-based) numbering (shifted in main), the
+    # same numbering as cluster_map keys and frame_vs_cluster.txt. Index
+    # cluster_of directly BY cpptraj frame number so the explorer's frame axis
+    # and cluster rug line up exactly with frame_vs_cluster.txt.
+    maxf = max(cluster_map) if cluster_map else max((e["end"] for e in evs), default=0)
+    cluster_of = [None] * (maxf + 1)
     for f, cl in (cluster_map or {}).items():
-        pf = f - offset
-        if 0 <= pf < n:
-            cluster_of[pf] = cl
+        if 0 <= f <= maxf:
+            cluster_of[f] = cl
+    n = maxf + 1
     data = dict(
         n=n, cluster_of=cluster_of, has_clusters=bool(cluster_map),
         jaccard=[[round(float(x), 4) for x in row] for row in M.tolist()],
@@ -563,12 +585,12 @@ function render(){
    const rx=[],ry=[],rt=[];
    shown.forEach((e,i)=>{for(let f=e.start;f<=e.end;f++){if(clSet.has(DATA.cluster_of[f])){
      rx.push(f);ry.push(i);rt.push("frame "+f+" | cluster "+DATA.cluster_of[f]+" | E"+e.id);}}});
-   traces.push({x:rx,y:ry,text:rt,mode:"markers",type:"scattergl",name:"cluster in event",
+   traces.push({x:rx,y:ry,text:rt,mode:"markers",type:"scatter",name:"cluster in event",
      hoverinfo:"text",marker:{symbol:"line-ns",size:12,line:{width:2},color:"#e41a1c"}});
    const bx=[],bt=[];
    for(let f=0;f<DATA.cluster_of.length;f++){if(clSet.has(DATA.cluster_of[f])){
      bx.push(f);bt.push("frame "+f+" | cluster "+DATA.cluster_of[f]);}}
-   traces.push({x:bx,y:bx.map(()=>-2),text:bt,mode:"markers",type:"scattergl",
+   traces.push({x:bx,y:bx.map(()=>-2),text:bt,mode:"markers",type:"scatter",
      name:"cluster (all frames)",hoverinfo:"text",
      marker:{symbol:"line-ns",size:10,line:{width:1.3},color:"#377eb8"}});
  }
@@ -643,6 +665,7 @@ def run_one(bool_df, cost, out_dir, args, cluster_map, filt_desc):
     pen = args.penalty if args.penalty is not None else beta_bic * args.penalty_scale
     segs = segment(signal, pen, args.min_size, args.jump, cost)
     events, tau = label_events(signal, segs, frames, residues)
+    events = merge_adjacent(events)          # collapse consecutive same-residue-set segments
     events = add_recurrence(events)
     events.sort(key=lambda e: e["start_frame"])
 
@@ -655,11 +678,11 @@ def run_one(bool_df, cost, out_dir, args, cluster_map, filt_desc):
                         start=e["start_frame"], end=e["end_frame"],
                         duration=e["duration"]))
 
-    # cluster association
+    # cluster association — event frames are already in cpptraj (1-based)
+    # numbering (shifted in main), matching cluster_map keys, so offset = 0 here.
     if cluster_map:
         for e in evs:
-            cnt = event_cluster_counts(e["start"], e["end"], cluster_map,
-                                       args.cluster_offset)
+            cnt = event_cluster_counts(e["start"], e["end"], cluster_map, 0)
             e["breakdown"], e["ncl"], e["dom"] = cluster_summary(cnt)
 
     df = events_dataframe(evs)
@@ -685,7 +708,7 @@ def run_one(bool_df, cost, out_dir, args, cluster_map, filt_desc):
         make_barcode_html(bool_df, evs,
                           os.path.join(out_dir, "events_barcode.html"),
                           os.path.basename(out_dir))
-        write_explorer_html(evs, cluster_map, args.cluster_offset, M,
+        write_explorer_html(evs, cluster_map, M,
                             os.path.join(out_dir, "event_explorer.html"),
                             os.path.basename(out_dir))
 
@@ -716,8 +739,10 @@ def main():
     ap.add_argument("--penalty-scale", type=float, default=1.0, help="multiply BIC penalty")
     ap.add_argument("--min-size", type=int, default=1, help="min segment length (1 = none)")
     ap.add_argument("--jump", type=int, default=1, help="change-point grid (1 = every frame)")
-    ap.add_argument("--cluster-offset", type=int, default=1,
-                    help="added to event frame for cluster lookup (ProLIF 0 -> cpptraj 1)")
+    ap.add_argument("--cluster-offset", type=int, default=0,
+                    help="added to the frame index from interactions_per_frame.csv. "
+                         "That file is now 1-based (run_prolif.py), matching "
+                         "frame_vs_cluster.txt, so default 0 (no shift).")
     args = ap.parse_args()
 
     if not os.path.isfile(args.prolif):
@@ -730,8 +755,15 @@ def main():
     keep = {s.strip().lower() for s in args.interactions.split(",") if s.strip()}
     drop = {s.strip().lower() for s in args.exclude.split(",") if s.strip()}
     bool_df, filt_desc = filter_interactions(bool_df, keep, drop)
+    # Report frames in the cluster-file (cpptraj, 1-based) convention. ProLIF's
+    # interactions_per_frame.csv is 0-based; cpptraj's frame_vs_cluster.txt is
+    # 1-based (ProLIF frame N = cpptraj frame N + cluster_offset). Shift the frame
+    # index HERE so every downstream output (events.csv, barcode, explorer) uses
+    # the same numbering as frame_vs_cluster.txt. cluster_offset default = 1.
+    bool_df.index = bool_df.index + args.cluster_offset
     print(f"  {bool_df.shape[0]} frames, {bool_df.shape[1]} (residue,interaction) "
-          f"columns, interactions: {filt_desc}")
+          f"columns, interactions: {filt_desc}  "
+          f"(frames shown 1-based, +{args.cluster_offset} to match frame_vs_cluster.txt)")
     if bool_df.shape[1] == 0:
         sys.exit("ERROR: no interaction columns left after filtering.")
 

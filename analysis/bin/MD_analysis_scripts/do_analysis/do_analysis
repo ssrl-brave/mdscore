@@ -38,7 +38,9 @@
 #   --gist-stride   N   GIST: use every Nth frame         (default 10)
 #   --prolif-jobs   N   run ProLIF with N cores on EVERY trial (0 = skip) (def 0)
 #   --skip-gist         do not run GIST (code stays; just skipped)
-#   --skip-mmgbsa       do not run MMGBSA (code stays; just skipped)
+#   --event-residues[-file] STR/FILE  pocket residues -> per-event MMGBSA on
+#                        events touching them (both Bernoulli & Gaussian sets)
+#   --event-mmgbsa-method gb|pb|both   (default gb) ; --skip-event-mmgbsa
 #   --skip-dihedral     do not run dihedral entropy
 #   --force             recompute every step even if outputs already exist
 #                       (default: skip steps whose output is already present,
@@ -78,7 +80,10 @@ PROLIF_JOBS=0
 PROLIF_TRIAL=1
 DO_GIST=1
 DO_DIHEDRAL=1
-DO_MMGBSA=1
+EVENT_RESIDUES=""
+EVENT_RESIDUES_FILE=""
+EVENT_MMGBSA_METHOD="gb"
+DO_EVENT_MMGBSA=1
 FORCE=0
 
 POS=()
@@ -101,7 +106,10 @@ while [ $# -gt 0 ]; do
     --prolif-trial)  PROLIF_TRIAL="$2"; shift ;;
     --skip-gist)     DO_GIST=0 ;;
     --skip-dihedral) DO_DIHEDRAL=0 ;;
-    --skip-mmgbsa)   DO_MMGBSA=0 ;;
+    --event-residues)      EVENT_RESIDUES="$2"; shift ;;
+    --event-residues-file) EVENT_RESIDUES_FILE="$2"; shift ;;
+    --event-mmgbsa-method) EVENT_MMGBSA_METHOD="$2"; shift ;;
+    --skip-event-mmgbsa)   DO_EVENT_MMGBSA=0 ;;
     --force)         FORCE=1 ;;
     -*)              echo "ERROR: unknown option $1"; exit 1 ;;
     *)               POS+=("$1") ;;
@@ -127,7 +135,6 @@ SYSTEM_NAME="${SYSTEM_NAME%_mapped}"
 # shared input files (system-level, same for all trials)
 PRMTOP="$SYS/mdout.tleap/complex_solvated.prmtop"
 PDB="$SYS/mdout.tleap/complex_solvated.pdb"
-HMASS="$SYS/mdout.parmed/system_hmass.top"
 MOL2="$SYS/mdout.antechamber/ligand.mol2"
 for f in "$PRMTOP" "$PDB"; do
   [ -f "$f" ] || { echo "ERROR: required input missing: $f"; exit 1; }
@@ -144,7 +151,7 @@ echo "   system dir : $SYS"
 echo "   output dir : $OUT"
 echo "   trials     : $TRIALS   |  protein :$PROT_FIRST-$PROT_LAST  ligand :$LIG_RES ($LIG_RESNAME)"
 echo "   contacts   : $CONTACTS  (>=${MIN_SYSTEMS} systems -> $(echo $RESIDUES | tr ',' ' ' | wc -w) residues)"
-echo "   MMGBSA     : $([ $DO_MMGBSA -eq 1 ] && echo 'per trial' || echo '(SKIPPED)')"
+echo "   event-MMGBSA: $([ $DO_EVENT_MMGBSA -eq 1 ] && { [ -n "$EVENT_RESIDUES" ] || [ -n "$EVENT_RESIDUES_FILE" ]; } && echo "per event ($EVENT_MMGBSA_METHOD)" || echo '(off — no --event-residues[-file])')"
 echo "   GIST       : trial $GIST_TRIAL, every ${GIST_STRIDE}th frame $([ $DO_GIST -eq 1 ] || echo '(SKIPPED)')"
 echo "   dihedral   : per trial $([ $DO_DIHEDRAL -eq 1 ] || echo '(SKIPPED)')"
 echo "   ProLIF     : $([ "$PROLIF_JOBS" -gt 0 ] 2>/dev/null && echo "all trials, $PROLIF_JOBS cores" || echo 'skipped')"
@@ -303,26 +310,9 @@ EOF
     run_step "[e2] top-cluster RMSD" cpptraj_in "$TDIR/_e2_clustrmsd.in"
   else echo; echo ">> [e2] skip (lig_clustering_rmsd.out exists)"; fi
 
-  # ---- step e3: MMGBSA (slowest step) -------------------------------------
-  if [ "$DO_MMGBSA" -eq 0 ]; then
-    echo; echo ">> [e3] MMGBSA -- SKIPPED (--skip-mmgbsa)"
-  elif need "$TDIR/mmgbsa/FINAL_RESULTS_MMPBSA.dat"; then
-    if [ -f "$HMASS" ] && [ -e "$TDIR/Clustering/clusttraj.c0" ]; then
-      mkdir -p "$STEPLOGDIR"
-      echo; echo ">> [e3] MMGBSA (slowest step)"
-      cp "$HMASS" "$TDIR/mmgbsa/system_hmass.top"
-      ( cd "$TDIR/mmgbsa" && \
-        ante-MMPBSA.py -p system_hmass.top -m :${PROT_FIRST}-${PROT_LAST} -s :WAT,Na+,Cl- \
-            -c com.prmtop -r rec.prmtop -l ligand.prmtop --radii mbondi3 && \
-        python "$(which MMPBSA.py)" -O -i "$SCRIPTS/mmpbsa.in" \
-            -o FINAL_RESULTS_MMPBSA.dat \
-            -cp com.prmtop -rp rec.prmtop -lp ligand.prmtop \
-            -y ../Clustering/clusttraj.c0 ) 2>&1 | tee "$STEPLOGDIR/e3_MMGBSA.log"
-      [ "${PIPESTATUS[0]}" -ne 0 ] && echo "   [warn] MMGBSA failed for trial $t"
-    else
-      echo "   [warn] skipping MMGBSA (missing hmass topology or clusttraj.c0)"
-    fi
-  else echo; echo ">> [e3] skip MMGBSA (FINAL_RESULTS_MMPBSA.dat exists)"; fi
+  # (whole-trajectory MMGBSA removed by design — we only do per-event MMGBSA,
+  #  which uses the same Arup GB protocol: ante-MMPBSA --radii mbondi3 +
+  #  mmpbsa.in igb=8, saltcon=0.1. See the [event-mmgbsa] step below.)
 
   # ---- step f: active-site (contact-residue) water count -------------------
   if need "$TDIR/water.dat"; then
@@ -351,15 +341,6 @@ EOF
           --lig-resname "$LIG_RESNAME" --out "$TDIR/avg_distances.txt"
   else echo; echo ">> [h] skip (avg_distances.txt exists)"; fi
 
-  # ---- step j: collect MMGBSA energy --------------------------------------
-  if [ "$DO_MMGBSA" -eq 0 ]; then
-    echo; echo ">> [j] collect energy -- SKIPPED (--skip-mmgbsa)"
-  elif need "$TDIR/avg_energies.dat"; then
-    run_step "[j] collect energy" \
-      python "$SCRIPTS/get_energies.py" \
-          --mmgbsa "$TDIR/mmgbsa/FINAL_RESULTS_MMPBSA.dat" \
-          --out "$TDIR/avg_energies.dat"
-  else echo; echo ">> [j] skip (avg_energies.dat exists)"; fi
 
   # ---- dihedral entropy (per trial) ---------------------------------------
   if [ "$DO_DIHEDRAL" -eq 1 ]; then
@@ -393,6 +374,23 @@ EOF
               --clusters "$TDIR/Clustering/frame_vs_cluster.txt" \
               --out-dir "$TDIR/prolif" --cost both
       else echo; echo ">> [events] skip trial $t (Bernoulli/events.csv exists)"; fi
+
+      # ---- per-event MMGBSA over events that touch the pocket residues ------
+      # events.csv is 1-based (prolif_events shift), so --frame-offset 0.
+      # output goes inside the trial folder: trial_N/MMGBSA/
+      if [ "$DO_EVENT_MMGBSA" -eq 1 ] \
+         && { [ -n "$EVENT_RESIDUES" ] || [ -n "$EVENT_RESIDUES_FILE" ]; } \
+         && [ -f "$TDIR/prolif/Bernoulli/events.csv" ]; then
+        EVCORES="$([ "$PROLIF_JOBS" -gt 0 ] 2>/dev/null && echo "$PROLIF_JOBS" || echo 4)"
+        if need "$TDIR/MMGBSA/Bernoulli_results.csv"; then
+          run_step "[event-mmgbsa] trial $t ($EVENT_MMGBSA_METHOD, $EVCORES cores)" \
+            python "$SCRIPTS/mmgbsa_events.py" --trial-dir "$TDIR" \
+                ${EVENT_RESIDUES:+--residues "$EVENT_RESIDUES"} \
+                ${EVENT_RESIDUES_FILE:+--residues-file "$EVENT_RESIDUES_FILE"} \
+                --method "$EVENT_MMGBSA_METHOD" --sets Bernoulli,Gaussian \
+                --frame-offset 0 --cores "$EVCORES"
+        else echo; echo ">> [event-mmgbsa] skip trial $t (results exist)"; fi
+      fi
     fi
   fi
 done
